@@ -9,12 +9,12 @@ class RobotVacuumDriver(MiioBaseDriver):
 	def get_menu_entries(self) -> list:
 		return [
 			("&Status", "status", None),
-			("&Start cleaning", "start", None),
+			("Start &cleaning", "start", None),
 			("&Pause", "pause", None),
-			("&Stop", "stop", None),
+			("S&top", "stop", None),
 			("Return to &dock (Charge)", "home", None),
 			("&Find robot (Locate)", "find", None),
-			("Fan &power...", "fanspeed_dialog", None),
+			("Fan po&wer...", "fanspeed_dialog", None),
 		]
 
 	def get_flat_commands(self) -> list[CommandDef]:

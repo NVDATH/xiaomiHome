@@ -1,19 +1,14 @@
 # -*- coding: utf-8 -*-
-import os
 import re
-import tempfile
 import threading
-import urllib.request
 import uuid
-import webbrowser
 import api
 import gui
 from gui import guiHelper
 from gui.settingsDialogs import SettingsPanel
-from logHandler import log
-import tones
 import ui
 import wx
+from .cloudimport import import_devices, pick_device
 from .core import (
 	get_effective_exposed_shortcuts,
 	load_config,
@@ -139,6 +134,10 @@ class _DeviceEditDialog(wx.Dialog):
 		self.typeChoice.SetSelection(sel_idx)
 		self.typeChoice.Bind(wx.EVT_CHOICE, self._onTypeChange)
 
+		# Placed after the type, which decides the devices that are offered.
+		fillBtn = sHelper.addItem(wx.Button(self, label="Fill from &account..."))
+		fillBtn.Bind(wx.EVT_BUTTON, lambda evt: pick_device(self, self._selectedType(), self._fill))
+
 		self.nameText = sHelper.addLabeledControl(
 			"&Nickname (e.g. Bedroom Purifier, Living Room TV):",
 			wx.TextCtrl,
@@ -155,7 +154,7 @@ class _DeviceEditDialog(wx.Dialog):
 			value=self._orig.get("mac", ""),
 		)
 		self.tokenText = sHelper.addLabeledControl(
-			"Device &Token (32-char hex, not needed for TV):",
+			"Device to&ken (32-char hex, not needed for TV):",
 			wx.TextCtrl,
 			value=self._orig.get("token", ""),
 		)
@@ -174,6 +173,20 @@ class _DeviceEditDialog(wx.Dialog):
 		self.Bind(wx.EVT_BUTTON, self._onOk, id=wx.ID_OK)
 		self._updateFieldStates()
 		self.typeChoice.SetFocus()
+
+	def _fill(self, values: dict):
+		index = next((i for i, (t, _) in enumerate(DRIVER_CHOICES) if t == values["type"]), wx.NOT_FOUND)
+		if index != wx.NOT_FOUND:
+			self.typeChoice.SetSelection(index)
+			self._updateFieldStates()
+		# A nickname the person already typed is kept.
+		if not self.nameText.GetValue().strip():
+			self.nameText.SetValue(values["name"])
+		for control, key in (
+			(self.ipText, "ip"), (self.macText, "mac"), (self.tokenText, "token"), (self.modelText, "model")):
+			control.SetValue(values[key])
+		self.nameText.SetFocus()
+		ui.message("Filled from your account. Check the fields, then press OK.")
 
 	def _selectedType(self) -> str:
 		idx = self.typeChoice.GetSelection()
@@ -268,15 +281,21 @@ class XiaomiHomeSettingsPanel(SettingsPanel):
 
 		sHelper = guiHelper.BoxSizerHelper(self, sizer=settingsSizer)
 
+		# A list with columns is spoken correctly when it is empty, unlike a list box.
 		self.deviceList = sHelper.addLabeledControl(
-			"&Configured devices:",
-			wx.ListBox,
-			choices=[],
+			"De&vices:",
+			wx.ListCtrl,
+			style=wx.LC_REPORT | wx.LC_SINGLE_SEL,
+			size=(640, 150),
 		)
-		self.deviceList.Bind(wx.EVT_LISTBOX, self._onSelectionChange)
+		columns = (("Name", 170), ("Type", 190), ("Address", 130), ("Model", 120), ("Protocol", 70))
+		for index, (title, width) in enumerate(columns):
+			self.deviceList.InsertColumn(index, title, width=self.FromDIP(width))
+		self.deviceList.Bind(wx.EVT_LIST_ITEM_SELECTED, self._onSelectionChange)
+		self.deviceList.Bind(wx.EVT_LIST_ITEM_DESELECTED, self._onSelectionChange)
 
 		manageRow = guiHelper.BoxSizerHelper(self, orientation=wx.HORIZONTAL)
-		self.addBtn = manageRow.addItem(wx.Button(self, label="&Add..."))
+		self.addBtn = manageRow.addItem(wx.Button(self, label="A&dd..."))
 		self.addBtn.Bind(wx.EVT_BUTTON, self._onAdd)
 
 		self.editBtn = manageRow.addItem(wx.Button(self, label="&Edit..."))
@@ -293,36 +312,41 @@ class XiaomiHomeSettingsPanel(SettingsPanel):
 		self.diagBtn = toolsRow.addItem(wx.Button(self, label="Run Dia&gnostics..."))
 		self.diagBtn.Bind(wx.EVT_BUTTON, self._onRunDiagnostics)
 
-		self.downloadToolkitBtn = toolsRow.addItem(wx.Button(self, label="Download && Install &Mi Home Toolkit..."))
-		self.downloadToolkitBtn.Bind(wx.EVT_BUTTON, self._onDownloadToolkit)
+		self.importBtn = toolsRow.addItem(wx.Button(self, label="Get devices from &Mi account..."))
+		self.importBtn.Bind(wx.EVT_BUTTON, self._onImport)
 		sHelper.addItem(toolsRow.sizer)
 
 		self._refreshList(select_idx=0)
 
-	def _formatDeviceEntry(self, dev: dict) -> str:
+	def _deviceRow(self, dev: dict) -> tuple:
 		drv = get_driver(dev.get("type", ""))
-		type_name = drv.display_name if drv else dev.get("type", "Unknown")
-		tags = [type_name]
-		if dev.get("model"):
-			tags.append(dev["model"])
-		if dev.get("protocol"):
-			tags.append(dev["protocol"].upper())
-		loc = dev.get("ip") or dev.get("mac") or "Auto-scan"
-		return f"{dev.get('name', 'Unnamed')} ({loc}) [{', '.join(tags)}]"
+		return (
+			dev.get("name", "Unnamed"),
+			drv.display_name if drv else dev.get("type", "Unknown"),
+			dev.get("ip") or dev.get("mac") or "Auto-scan",
+			dev.get("model", ""),
+			dev.get("protocol", "").upper(),
+		)
 
 	def _refreshList(self, select_idx: int | None = None):
-		items = [self._formatDeviceEntry(d) for d in self._devices]
-		self.deviceList.Set(items)
-		if items:
-			idx = 0 if select_idx is None else max(0, min(len(items) - 1, select_idx))
-			self.deviceList.SetSelection(idx)
+		# An emptied list that keeps the focus is spoken as "unknown", so leave it first.
+		if not self._devices and self.deviceList.HasFocus():
+			self.addBtn.SetFocus()
+		self.deviceList.DeleteAllItems()
+		for dev in self._devices:
+			self.deviceList.Append(self._deviceRow(dev))
+		if self._devices:
+			idx = 0 if select_idx is None else max(0, min(len(self._devices) - 1, select_idx))
+			self.deviceList.Select(idx)
+			self.deviceList.Focus(idx)
 		self._updateButtonStates()
 
 	def _onSelectionChange(self, evt):
 		self._updateButtonStates()
+		evt.Skip()
 
 	def _updateButtonStates(self):
-		idx = self.deviceList.GetSelection()
+		idx = self.deviceList.GetFirstSelected()
 		has_sel = idx != wx.NOT_FOUND and 0 <= idx < len(self._devices)
 		self.editBtn.Enable(has_sel)
 		self.removeBtn.Enable(has_sel)
@@ -343,7 +367,7 @@ class XiaomiHomeSettingsPanel(SettingsPanel):
 				pass
 
 	def _onEdit(self, evt):
-		idx = self.deviceList.GetSelection()
+		idx = self.deviceList.GetFirstSelected()
 		if idx == wx.NOT_FOUND:
 			return
 		dlg = _DeviceEditDialog(self, self._devices[idx])
@@ -358,7 +382,7 @@ class XiaomiHomeSettingsPanel(SettingsPanel):
 				pass
 
 	def _onRemove(self, evt):
-		idx = self.deviceList.GetSelection()
+		idx = self.deviceList.GetFirstSelected()
 		if idx == wx.NOT_FOUND:
 			return
 		dev = self._devices[idx]
@@ -374,9 +398,10 @@ class XiaomiHomeSettingsPanel(SettingsPanel):
 				prefix = f"{removed_id}:"
 				self._exposedList = [k for k in self._exposedList if not k.startswith(prefix)]
 			self._refreshList(select_idx=idx)
+			(self.deviceList if self._devices else self.addBtn).SetFocus()
 
 	def _onManageShortcuts(self, evt):
-		idx = self.deviceList.GetSelection()
+		idx = self.deviceList.GetFirstSelected()
 		if idx == wx.NOT_FOUND or not (0 <= idx < len(self._devices)):
 			return
 		dev = self._devices[idx]
@@ -397,7 +422,7 @@ class XiaomiHomeSettingsPanel(SettingsPanel):
 				pass
 
 	def _onRunDiagnostics(self, evt):
-		idx = self.deviceList.GetSelection()
+		idx = self.deviceList.GetFirstSelected()
 		if idx == wx.NOT_FOUND or not (0 <= idx < len(self._devices)):
 			return
 		dev = dict(self._devices[idx])
@@ -463,201 +488,13 @@ class XiaomiHomeSettingsPanel(SettingsPanel):
 
 		threading.Thread(target=worker, name="XiaomiHomeDiagnostics", daemon=True).start()
 
-	def _onDownloadToolkit(self, evt):
-		self.downloadToolkitBtn.Disable()
-		self._dlCancelled = False
-		self._progressDlg = wx.ProgressDialog(
-			"Downloading Mi Home Toolkit",
-			"Checking latest release...",
-			maximum=100,
-			parent=self,
-			style=wx.PD_APP_MODAL | wx.PD_AUTO_HIDE | wx.PD_CAN_ABORT | wx.PD_ELAPSED_TIME,
-		)
-		threading.Thread(target=self._fetchAndInstallToolkit, daemon=True).start()
+	def _onImport(self, evt):
+		def done(added, updated):
+			self._refreshList(select_idx=len(self._devices) - 1)
+			self.deviceList.SetFocus()
+			ui.message(f"{added} devices added, {updated} updated. Press OK to keep them.")
 
-	def _updateDownloadProgress(self, percent: int, status_msg: str) -> bool:
-		"""Update wx.ProgressDialog safely from worker thread. Returns False if user clicked Cancel."""
-		res = {"cont": True}
-		done = threading.Event()
-
-		def _ui_update():
-			try:
-				if getattr(self, "_progressDlg", None):
-					if percent < 0:
-						cont, _skip = self._progressDlg.Pulse(status_msg)
-					else:
-						cont, _skip = self._progressDlg.Update(min(100, max(0, percent)), status_msg)
-					res["cont"] = cont
-			except RuntimeError:
-				res["cont"] = False
-			finally:
-				done.set()
-
-		wx.CallAfter(_ui_update)
-		done.wait(5.0)
-		return res["cont"]
-
-	def _fetchAndInstallToolkit(self):
-		latest_url = "https://" + "/".join([
-			"github.com",
-			"ApplY3D",
-			"mi-home-toolkit",
-			"releases",
-			"latest",
-		])
-		headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
-		download_url = None
-		target_filename = "MiHomeToolkit-windows-x64.msi"
-		saved_path = None
-		error_msg = None
-
-		try:
-			req = urllib.request.Request(latest_url, headers=headers)
-			with urllib.request.urlopen(req, timeout=15) as resp:
-				final_url = resp.geturl()
-				html = resp.read().decode("utf-8", errors="replace")
-
-			tag_match = re.search(r"/releases/tag/([^/?#]+)", final_url)
-			if tag_match:
-				tag = tag_match.group(1)
-				ver = tag.lstrip("vV")
-				for filename in (
-					f"MiHomeToolkit-{ver}-windows-x64.msi",
-					f"MiHomeToolkit-{ver}-windows-x64-setup.exe",
-				):
-					candidate = "https://" + "/".join([
-						"github.com",
-						"ApplY3D",
-						"mi-home-toolkit",
-						"releases",
-						"download",
-						tag,
-						filename,
-					])
-					if filename in html or tag in final_url:
-						download_url = candidate
-						target_filename = filename
-						break
-
-			if not download_url:
-				href_match = re.search(
-					r'href="(/ApplY3D/mi-home-toolkit/releases/download/[^"]+/(MiHomeToolkit-[^"]+(?:windows-x64\.msi|windows-x64-setup\.exe)))"',
-					html,
-					re.IGNORECASE,
-				)
-				if href_match:
-					download_url = "https://github.com" + href_match.group(1)
-					target_filename = href_match.group(2)
-
-			if not download_url:
-				raise RuntimeError("Could not find Windows x64 installer link on release page.")
-
-			if not self._updateDownloadProgress(0, f"Downloading {target_filename}..."):
-				self._dlCancelled = True
-				return
-
-			temp_dir = os.environ.get("TEMP") or tempfile.gettempdir()
-			dest_path = os.path.join(temp_dir, target_filename)
-			part_path = dest_path + ".part"
-
-			dl_req = urllib.request.Request(download_url, headers=headers)
-			with urllib.request.urlopen(dl_req, timeout=30) as resp:
-				total_str = resp.headers.get("Content-Length")
-				total_bytes = int(total_str) if total_str and total_str.isdigit() else 0
-				downloaded = 0
-				last_reported_pct = -1
-				last_beep_pct = -10
-
-				with open(part_path, "wb") as out_f:
-					while True:
-						chunk = resp.read(65536)
-						if not chunk:
-							break
-						out_f.write(chunk)
-						downloaded += len(chunk)
-
-						if total_bytes > 0:
-							pct = int(downloaded * 100 / total_bytes)
-							if pct != last_reported_pct:
-								last_reported_pct = pct
-								mb_done = downloaded / (1024 * 1024)
-								mb_total = total_bytes / (1024 * 1024)
-								if not self._updateDownloadProgress(
-									pct,
-									f"Downloading {target_filename}: {pct}% ({mb_done:.1f} / {mb_total:.1f} MB)",
-								):
-									self._dlCancelled = True
-									break
-								if pct - last_beep_pct >= 10:
-									last_beep_pct = pct
-									wx.CallAfter(tones.beep, 440 + pct * 4, 30)
-						else:
-							mb_done = downloaded / (1024 * 1024)
-							if not self._updateDownloadProgress(
-								-1,
-								f"Downloading {target_filename}: {mb_done:.1f} MB...",
-							):
-								self._dlCancelled = True
-								break
-
-			if self._dlCancelled:
-				try:
-					if os.path.exists(part_path):
-						os.remove(part_path)
-				except OSError:
-					pass
-				return
-
-			if os.path.exists(dest_path):
-				try:
-					os.remove(dest_path)
-				except OSError:
-					pass
-			os.replace(part_path, dest_path)
-			saved_path = dest_path
-
-		except Exception as e:
-			log.error(f"XiaomiHome: failed to download toolkit: {e!r}", exc_info=True)
-			error_msg = str(e)
-
-		def finish():
-			dlg = getattr(self, "_progressDlg", None)
-			self._progressDlg = None
-			if dlg:
-				try:
-					dlg.Destroy()
-				except RuntimeError:
-					pass
-			try:
-				self.downloadToolkitBtn.Enable()
-			except RuntimeError:
-				pass
-
-			if self._dlCancelled:
-				ui.message("Download cancelled.")
-				return
-
-			if saved_path and os.path.exists(saved_path):
-				tones.beep(880, 80)
-				ui.message(f"Download complete. Launching {target_filename}...")
-				try:
-					os.startfile(saved_path)
-				except Exception as launch_err:
-					log.error(f"XiaomiHome: failed to launch installer: {launch_err!r}")
-					gui.messageBox(
-						f"Downloaded to:\n{saved_path}\n\nCould not launch automatically: {launch_err}",
-						"Xiaomi Home",
-						wx.OK | wx.ICON_INFORMATION,
-					)
-			else:
-				if gui.messageBox(
-					f"Direct download failed ({error_msg}).\n\nDo you want to open the GitHub releases page in your browser instead?",
-					"Download Error",
-					wx.YES_NO | wx.ICON_WARNING,
-				) == wx.YES:
-					webbrowser.open(latest_url)
-
-		wx.CallAfter(finish)
+		import_devices(self, self._devices, done)
 
 	def onSave(self):
 		save_config({

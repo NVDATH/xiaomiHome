@@ -13,7 +13,7 @@ class SmartLightDriver(MiioBaseDriver):
 			("Turn o&ff", "off", None),
 			("&Toggle", "toggle", None),
 			("&Brightness...", "brightness_dialog", None),
-			("Color &temperature", None, [
+			("&Color temperature", None, [
 				("&Warm (2700K)", "ct", 2700),
 				("&Neutral (4000K)", "ct", 4000),
 				("&Daylight (5700K)", "ct", 5700),

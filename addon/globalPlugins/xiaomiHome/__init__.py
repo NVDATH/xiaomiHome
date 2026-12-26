@@ -2,6 +2,7 @@
 import re
 import threading
 import globalPluginHandler
+import globalVars
 import gui
 from gui.settingsDialogs import NVDASettingsDialog
 from logHandler import log
@@ -21,8 +22,10 @@ from .core import (
 	load_config,
 	parse_shortcut_key,
 )
-from .drivers import get_driver
+from .drivers import get_all_drivers, get_driver
+from .drivers.base import Failure
 from .settings import XiaomiHomeSettingsPanel
+
 
 BEEP_INTERVAL = 1.5
 _SCRIPT_CATEGORY = "Xiaomi Home"
@@ -84,6 +87,13 @@ def _find_device(dev_id: str) -> dict | None:
 			return d
 	return None
 
+def _execute(dev: dict, action: str, value, ask_cb) -> str:
+	def execute():
+		return execute_device_command(dev, action, value, say_cb=_say, ask_cb=ask_cb)
+
+	drv = get_driver(dev.get("type", ""))
+	return drv.run(dev, action, value, execute) if drv else execute()
+
 def _worker(dev_id: str, action: str, value, done: threading.Event):
 	try:
 		if not _workLock.acquire(False):
@@ -98,7 +108,7 @@ def _worker(dev_id: str, action: str, value, done: threading.Event):
 				multi = len(cfg.get("devices", [])) > 1
 				prefix = f"{dev.get('name', 'Device')}: " if multi else ""
 				ask_cb = _askUser if action == "pair" else None
-				raw_msg = execute_device_command(dev, action, value, say_cb=_say, ask_cb=ask_cb)
+				raw_msg = _execute(dev, action, value, ask_cb)
 				message = f"{prefix}{raw_msg}" if prefix and not raw_msg.startswith(prefix) else raw_msg
 		except Exception as e:
 			log.error(f"XiaomiHome: command {dev_id}/{action} failed", exc_info=True)
@@ -170,8 +180,12 @@ class _RangeSliderDialog(wx.Dialog):
 		threading.Thread(target=self._workerSend, args=(val,), daemon=True).start()
 
 	def _workerSend(self, val: int):
-		dev = _find_device(self._dev_id)
-		msg = execute_device_command(dev, self._set_action, val) if dev else "Device not found."
+		try:
+			dev = _find_device(self._dev_id)
+			msg = execute_device_command(dev, self._set_action, val) if dev else Failure("Device not found.")
+		except Exception as e:
+			log.error(f"XiaomiHome: slider {self._set_action} failed", exc_info=True)
+			msg = Failure(f"Unexpected error: {e}")
 		wx.CallAfter(self._onSendComplete, msg)
 
 	def _onSendComplete(self, msg: str):
@@ -182,7 +196,7 @@ class _RangeSliderDialog(wx.Dialog):
 			next_val = self._queuedVal
 			self._queuedVal = None
 			self._dispatchVal(next_val)
-		elif "error" in msg.lower() or "failed" in msg.lower() or "rejected" in msg.lower():
+		elif isinstance(msg, Failure):
 			_speak(msg)
 
 	def _onClose(self, evt):
@@ -205,7 +219,14 @@ def _open_slider_dialog(dev_id: str, action: str):
 		return
 
 	def fetch_and_show():
-		raw = execute_device_command(dev, spec["get_action"], None)
+		try:
+			raw = execute_device_command(dev, spec["get_action"], None, say_cb=_say)
+		except Exception as e:
+			log.error(f"XiaomiHome: cannot read the value for {action}", exc_info=True)
+			raw = Failure(f"Unexpected error: {e}")
+		if isinstance(raw, Failure):
+			_say(raw)
+			return
 		try:
 			initial = int(raw)
 		except (TypeError, ValueError):
@@ -241,6 +262,10 @@ def _open_slider_dialog(dev_id: str, action: str):
 	threading.Thread(target=fetch_and_show, name="XiaomiHomeSliderInit", daemon=True).start()
 
 def start_command(dev_id: str, action: str, value=None):
+	dev = _find_device(dev_id)
+	drv = get_driver(dev.get("type", "")) if dev else None
+	if drv and drv.open_action(dev_id, action):
+		return
 	if action.endswith("_dialog"):
 		_open_slider_dialog(dev_id, action)
 		return
@@ -292,6 +317,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		global _activePlugin
 		super().__init__()
 		_activePlugin = self
+		for drv in get_all_drivers():
+			drv.bind(_find_device, _speak, start_command)
 		self._dynamicScriptNames = []
 		NVDASettingsDialog.categoryClasses.append(XiaomiHomeSettingsPanel)
 		self._toolsMenuItem = None
@@ -311,7 +338,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			self._toolsSubMenu.DestroyItem(item)
 		_populate_devices_menu(self._toolsSubMenu)
 		self._toolsSubMenu.AppendSeparator()
-		settingsItem = self._toolsSubMenu.Append(wx.ID_ANY, "&Settings...")
+		settingsItem = self._toolsSubMenu.Append(wx.ID_ANY, "Settin&gs...")
 		self._toolsSubMenu.Bind(
 			wx.EVT_MENU,
 			lambda e: wx.CallAfter(gui.mainFrame.popupSettingsDialog, NVDASettingsDialog, XiaomiHomeSettingsPanel),
@@ -382,6 +409,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		global _terminating, _activePlugin
 		_terminating = True
 		_activePlugin = None
+		for drv in get_all_drivers():
+			drv.shutdown()
 		try:
 			NVDASettingsDialog.categoryClasses.remove(XiaomiHomeSettingsPanel)
 		except ValueError:
@@ -393,3 +422,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				pass
 			self._toolsMenuItem = None
 		super().terminate()
+
+# Device tokens and network commands must not be usable on secure screens.
+if globalVars.appArgs.secure:
+	GlobalPlugin = globalPluginHandler.GlobalPlugin  # noqa: F811

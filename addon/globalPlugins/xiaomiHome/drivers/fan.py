@@ -15,14 +15,14 @@ class SmartFanDriver(MiioBaseDriver):
 				("&Straight wind", "mode", "straight"),
 				("&Natural wind", "mode", "nature"),
 			]),
-			("Fan &speed...", "speed_dialog", None),
+			("Fan spee&d...", "speed_dialog", None),
 			("Os&cillation", None, [
 				("&Enable", "oscillate_on", None),
 				("&Disable", "oscillate_off", None),
 			]),
 			("&LED", None, [
 				("&On", "led_on", None),
-				("&Off", "led_off", None),
+				("O&ff", "led_off", None),
 			]),
 			("&Buzzer", None, [
 				("&Enable", "buzzer_on", None),

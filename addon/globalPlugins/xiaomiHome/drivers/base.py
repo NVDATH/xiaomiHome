@@ -5,6 +5,9 @@ from ..core import get_cached_ip, load_miio, save_cached_ip, scan_ip_by_mac
 
 _IP_RE = re.compile(r"^\d+\.\d+\.\d+\.\d+$")
 
+class Failure(str):
+	"""A message saying a command did not work, recognisable in any language."""
+
 @dataclass
 class CommandDef:
 	label: str
@@ -30,6 +33,22 @@ class BaseDeviceDriver:
 			if cmd.action == action and cmd.value == value:
 				return cmd.label
 		return None
+
+	# Hooks for a driver with behaviour of its own, such as a window or monitoring.
+
+	def bind(self, find_device, say, start_command):
+		"""Receive the plugin functions a driver may need."""
+
+	def open_action(self, dev_id: str, action: str) -> bool:
+		"""Handle an action that opens something; return False for an ordinary command."""
+		return False
+
+	def run(self, device: dict, action: str, value, execute) -> str:
+		"""Run a command; execute() sends it to the device."""
+		return execute()
+
+	def shutdown(self):
+		"""Release what the driver started."""
 
 	def get_slider_spec(self, dialog_action: str) -> dict | None:
 		"""Return dict with keys: title, label, get_action, set_action, min, max, default."""
@@ -111,7 +130,7 @@ class MiioBaseDriver(BaseDeviceDriver):
 		dev_name = device.get("name", self.display_name)
 		token = device.get("token", "").strip()
 		if not token:
-			return f"{dev_name}: token is missing. Please configure it in NVDA Settings > Xiaomi Home."
+			return Failure(f"{dev_name}: token is missing. Please configure it in NVDA Settings > Xiaomi Home.")
 
 		static_ip = device.get("ip", "").strip()
 		mac = device.get("mac", "").strip()
@@ -119,7 +138,7 @@ class MiioBaseDriver(BaseDeviceDriver):
 		try:
 			miio = load_miio()
 		except Exception as e:
-			return f"Failed to load python-miio library: {e}"
+			return Failure(f"Failed to load python-miio library: {e}")
 
 		no_answer = miio.DeviceException
 		rejected = getattr(miio, "DeviceError", ())
@@ -137,26 +156,26 @@ class MiioBaseDriver(BaseDeviceDriver):
 				save_cached_ip(dev_id, ip)
 				return res
 			except rejected as e:
-				return f"{dev_name} rejected the command: {e}"
+				return Failure(f"{dev_name} rejected the command: {e}")
 			except no_answer:
 				pass
 
 		if not mac:
-			return f"{dev_name} not reachable at configured IP and MAC address is missing for scan."
+			return Failure(f"{dev_name} not reachable at configured IP and MAC address is missing for scan.")
 
 		if say_cb:
 			say_cb(f"Searching the network for {dev_name}...")
 
 		fresh_ip = scan_ip_by_mac(mac, dev_id)
 		if not fresh_ip:
-			return f"{dev_name} not found on the network. Please check power and Wi-Fi connection."
+			return Failure(f"{dev_name} not found on the network. Please check power and Wi-Fi connection.")
 
 		try:
 			return self._exec_with_auto_protocol(miio, fresh_ip, token, device, action, value, on_detected_cb=on_detected_cb)
 		except rejected as e:
-			return f"{dev_name} rejected the command: {e}"
+			return Failure(f"{dev_name} rejected the command: {e}")
 		except no_answer as e:
-			return f"Connection failed: {e}"
+			return Failure(f"Connection failed: {e}")
 
 	def diagnose(self, device: dict, on_detected_cb=None) -> str:
 		dev_id = device.get("id", "default")
